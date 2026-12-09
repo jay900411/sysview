@@ -69,26 +69,97 @@ pub fn parse_mounts(text: &str) -> Vec<MountEntry> {
         .collect()
 }
 
+/// 解開核心的八進位跳脫。
+///
+/// 要**以位元組**組回去再當 UTF-8 解：核心只跳脫空白、tab、換行、反斜線，
+/// 其他位元組原樣輸出。逐 byte `as char` 會把中文標籤的 USB 碟
+/// （`/media/<帳號>/資料碟`）拆成一串 Latin-1 亂碼，畫面上錯，拿去開也開不到。
 fn unescape_mount(s: &str) -> String {
     if !s.contains('\\') {
         return s.to_owned();
     }
     let b = s.as_bytes();
-    let mut out = String::with_capacity(s.len());
+    let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
         if b[i] == b'\\' && i + 3 < b.len() {
-            let oct = &s[i + 1..i + 4];
-            if let Ok(v) = u8::from_str_radix(oct, 8) {
-                out.push(v as char);
+            if let Some(v) = std::str::from_utf8(&b[i + 1..i + 4])
+                .ok()
+                .and_then(|oct| u8::from_str_radix(oct, 8).ok())
+            {
+                out.push(v);
                 i += 4;
                 continue;
             }
         }
-        out.push(b[i] as char);
+        out.push(b[i]);
         i += 1;
     }
-    out
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// `/proc/self/mountinfo` 的一行，只留全碟掃描需要的欄位。
+///
+/// 比 `/proc/mounts` 多兩樣東西，掃描都用得到：
+/// * `dev`（major:minor）：開起掛載點以後比對，確定開到的就是這個檔案系統；
+/// * `root`：這個掛載是檔案系統裡的哪個子樹。只有 `/` 才是整顆；
+///   snap 的 `host-hunspell` 這類 bind mount 是 `/usr/share/hunspell`，
+///   掃它等於把同一顆碟的一角再算一次。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MountInfo {
+    pub dev: (u32, u32),
+    pub root: String,
+    pub mount_point: String,
+    pub fs_type: String,
+    pub device: String,
+}
+
+impl MountInfo {
+    pub fn entry(&self) -> MountEntry {
+        MountEntry {
+            device: self.device.clone(),
+            mount_point: self.mount_point.clone(),
+            fs_type: self.fs_type.clone(),
+        }
+    }
+}
+
+/// 解析 `/proc/self/mountinfo`。
+///
+/// 格式：`id parent maj:min root mountpoint opts [optional…] - fstype source superopts`。
+/// 可選欄位數量不定，所以用 ` - ` 切兩半；欄位裡的空白都被跳脫成 `\040`，不會誤切。
+pub fn parse_mountinfo(text: &str) -> Vec<MountInfo> {
+    text.lines()
+        .filter_map(|line| {
+            let (pre, post) = line.split_once(" - ")?;
+            let mut a = pre.split_ascii_whitespace();
+            let _id = a.next()?;
+            let _parent = a.next()?;
+            let (maj, min) = a.next()?.split_once(':')?;
+            let root = unescape_mount(a.next()?);
+            let mount_point = unescape_mount(a.next()?);
+            let mut b = post.split_ascii_whitespace();
+            let fs_type = b.next()?.to_owned();
+            let device = unescape_mount(b.next()?);
+            Some(MountInfo {
+                dev: (maj.parse().ok()?, min.parse().ok()?),
+                root,
+                mount_point,
+                fs_type,
+                device,
+            })
+        })
+        .collect()
+}
+
+/// 把 `st_dev` 拆回 (major, minor)，跟 mountinfo 的 `maj:min` 比對用。
+///
+/// glibc `gnu_dev_major/minor` 的編碼；自己寫是因為 libc crate 的版本
+/// 有的標 `unsafe`、有的不是，換版本就編不過。
+pub fn split_dev(dev: u64) -> (u32, u32) {
+    let major = ((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff);
+    let minor = (dev & 0xff) | ((dev >> 12) & !0xff);
+    (major as u32, minor as u32)
 }
 
 /// 該不該把這個掛載點列給使用者看。
@@ -484,6 +555,54 @@ mod tests {
             m[0].mount_point, "/mnt/my disk",
             "含空白的掛載點必須解碼 \\040"
         );
+    }
+
+    #[test]
+    fn keeps_non_ascii_mount_points_intact() {
+        // 中文標籤的 USB 碟：核心原樣輸出 UTF-8，只跳脫空白
+        let m = parse_mounts("/dev/sdc1 /media/ada/資料\\040碟 ext4 rw 0 0\n");
+        assert_eq!(m[0].mount_point, "/media/ada/資料 碟");
+    }
+
+    #[test]
+    fn parses_mountinfo_dev_and_bind_root() {
+        let m = parse_mountinfo(
+            "29 1 259:2 / / rw,relatime shared:1 - ext4 /dev/nvme0n1p2 rw,errors=remount-ro\n\
+             612 29 259:2 /usr/share/hunspell /var/snap/firefox/common/host-hunspell ro,noexec - ext4 /dev/nvme0n1p2 rw\n\
+             95 29 8:1 / /mnt/data rw,noatime shared:50 master:3 - ext4 /dev/sda1 rw\n\
+             700 29 8:32 / /media/ada/my\\040disk rw,nosuid,nodev shared:400 - ext4 /dev/sdc rw\n\
+             24 29 0:22 / /proc rw,nosuid - proc proc rw\n",
+        );
+        assert_eq!(m.len(), 5);
+        assert_eq!(m[0].dev, (259, 2));
+        assert_eq!(m[0].root, "/");
+        assert_eq!(
+            m[1].root, "/usr/share/hunspell",
+            "bind mount 的來源子樹要留著"
+        );
+        assert_eq!(m[2].dev, (8, 1), "可選欄位不定長，不能影響後半段");
+        assert_eq!(m[2].device, "/dev/sda1");
+        assert_eq!(m[3].mount_point, "/media/ada/my disk");
+        assert!(!is_real_filesystem(&m[4].entry()));
+    }
+
+    #[test]
+    fn split_dev_matches_glibc_encoding() {
+        assert_eq!(split_dev(0x801), (8, 1));
+        assert_eq!(split_dev(0x10302), (259, 2));
+        // major ≥ 4096、minor ≥ 256 會用到高位那幾段
+        let (maj, min) = (4097u64, 300u64);
+        let dev =
+            ((maj & 0xfff) << 8) | ((maj & !0xfff) << 32) | (min & 0xff) | ((min & !0xff) << 12);
+        assert_eq!(split_dev(dev), (4097, 300));
+        // 跟這台機器的根目錄實際對一次
+        use std::os::unix::fs::MetadataExt;
+        let text = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
+        let root = parse_mountinfo(&text)
+            .into_iter()
+            .rfind(|e| e.mount_point == "/")
+            .unwrap();
+        assert_eq!(split_dev(std::fs::metadata("/").unwrap().dev()), root.dev);
     }
 
     #[test]

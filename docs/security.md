@@ -150,6 +150,12 @@ per-user storage 掃描：
 * 不跨檔案系統邊界
 * 只 `lstat`，絕不 `open`。開一個沒有寫入端的 FIFO 會讓整個掃描永久卡住
 * 純 Rust 走訪，**不 fork `du`**，所以沒有任何指令注入面
+* User Storage 是每顆實體碟整顆走一遍、依檔案擁有者加總。要掃哪些碟由 helper
+  自己讀 `/proc/self/mountinfo`，**不接受任何參數**；只掃整顆檔案系統
+  （略過 bind mount），開起掛載點後比對 major:minor，對不上（被卸載、被疊掛）就不掃
+* **不掃 `fuse` / `fuse.*`**：一般使用者掛得起來，`fsname` 還能自稱 `/dev/…`。
+  root 的 `lstat` 會落到他的 daemon 手上，對方不回就卡在單一 syscall 裡，
+  deadline 也救不了。網路檔案系統（不是 `/dev/` 開頭）同樣不掃
 
 **9. helper 安裝方式檢查**
 
@@ -227,9 +233,12 @@ v2 直接呼叫 NVML（1.33 ms），**便宜約 10 倍**，而且沒有 fork 風
 
 per-user storage 掃描：
 
-* 有 deadline（整體 90 秒，平均分給每個使用者）
-* 有 entry 上限（300 萬）
-* 有遞迴深度上限（64 層）
+* 有 deadline（每顆碟 90 秒；最多四顆同時掃，所以整體約 90 秒而不是相加）
+* 有 entry 上限（已用 inode 數 × 2，下限 300 萬、上限 5000 萬；
+  XFS / Btrfs 不回報 inode 數就用上限）。家目錄明細仍是 300 萬
+* 有遞迴深度上限（64 層）。每層佔兩個 fd，四條 × 64 層仍在 sudo 預設的 1024 以內
+* 「用量在哪個資料夾」的記帳最多 20 萬格（家目錄底下直接開一百萬個資料夾也撐不爆
+  root 的 helper），每人每顆碟只回報前 40 名；路徑裡的控制字元換成 `?`
 * 可取消
 * **任何一項觸發就標記為 `partial`**，UI 明確顯示，不會讓使用者誤信不完整的數字
 
@@ -252,7 +261,7 @@ per-user storage 掃描：
 | `capability` 探測 | 5 s |
 | 讀取類操作 | 30 s |
 | `storage-user-detail` | 90 s |
-| `storage-users`（掃全部家目錄） | 150 s |
+| `storage-users`（掃每一顆實體碟） | 150 s |
 
 `std::process::Command::output()` 沒有逾時機制，所以這裡自己實作：
 兩條執行緒把 stdout/stderr 抽乾（避免管線塞滿造成死結），主執行緒輪詢

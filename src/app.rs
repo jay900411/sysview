@@ -258,9 +258,46 @@ pub struct AdminState {
     /// 展開某個使用者的儲存明細
     pub detail: Async<serde_json::Value>,
     pub detail_user: Option<String>,
+    /// 明細目前看的是哪顆碟（掛載點）。記掛載點而不是第幾個分頁：
+    /// 每個人有資料的碟不一樣，換人時「還是看 /mnt/data」才是對的
+    pub detail_mount: Option<String>,
 }
 
 impl AdminState {
+    /// 這份 User Storage 資料有沒有附「每個人的資料夾在哪」。
+    ///
+    /// 有的話明細直接從這裡畫：不必再呼叫 helper，換人、換碟都是即時的。
+    /// 舊版 helper 沒有這份，明細退回「另外掃一次家目錄」。
+    pub fn storage_has_places(&self) -> bool {
+        self.storage.ready().is_some_and(|v| {
+            v["users"]
+                .as_array()
+                .and_then(|u| u.first())
+                .and_then(|u| u["disks"].as_array())
+                .and_then(|d| d.first())
+                .is_some_and(|d| d["places"].is_array())
+        })
+    }
+
+    /// 明細現在該畫誰。
+    ///
+    /// 有資料夾清單時是**目前選到的那個人** —— 明細跟著 ↑↓ 走，不用每換一個人
+    /// 就按一次 Enter。舊格式要另外掃，只能畫按過 Enter 的那個人。
+    pub fn storage_detail_target(&self) -> Option<String> {
+        self.detail_user.as_ref()?;
+        if !self.storage_has_places() {
+            return self.detail_user.clone();
+        }
+        self.storage
+            .ready()?
+            .get("users")?
+            .as_array()?
+            .get(self.selected)?
+            .get("user")?
+            .as_str()
+            .map(str::to_owned)
+    }
+
     pub fn tab(&self) -> AdminTab {
         ADMIN_TABS[self.tab_index.min(ADMIN_TABS.len() - 1)]
     }
@@ -642,6 +679,11 @@ impl App {
 
     /// 展開某個使用者的儲存明細。
     pub fn request_storage_detail(&mut self, user: String) {
+        // 掃描結果已經附了每個人的資料夾在哪：直接打開，不必再以 root 掃一次
+        if self.admin.storage_has_places() {
+            self.admin.detail_user = Some(user);
+            return;
+        }
         if !self.privilege.state().is_available() || self.admin.detail.is_running() {
             return;
         }
@@ -847,6 +889,21 @@ impl App {
         }
 
         match key {
+            // User Storage 的明細開著、焦點在使用者列上：明細是 Enter 開出來的
+            // 那一層，Esc 先把它收起來，再按一次才往上退。
+            Key::Esc | Key::Backspace
+                if self.on_storage_user_row() && self.admin.detail_user.is_some() =>
+            {
+                self.admin.detail_user = None;
+            }
+            // 明細開著時 ←→ 換碟。使用者列是上下排的，←→ 在這裡本來沒有作用。
+            Key::Left | Key::Right
+                if self.on_storage_user_row()
+                    && self.admin.detail_user.is_some()
+                    && self.admin.storage_has_places() =>
+            {
+                self.switch_detail_disk(if key == Key::Left { -1 } else { 1 });
+            }
             // Esc 是統一的「回到上一層」，退到底就是回總覽。
             //
             // 到了總覽的分頁層就停住，**不會**離開程式：說明上寫的是
@@ -1007,13 +1064,7 @@ impl App {
                 // 焦點已經停在使用者那一列時，Enter 就是「展開這個人的明細」
                 // `list_index` 只有清單裡的列才有，分頁本身沒有 ——
                 // 用它判斷才不會在分頁上按 Enter 就跳去展開明細。
-                let on_user_row = self.view == View::Admin
-                    && self.admin.tab() == AdminTab::Storage
-                    && self
-                        .focus
-                        .and_then(|f| self.regions.get(f))
-                        .is_some_and(|r| r.list_index.is_some());
-                if on_user_row {
+                if self.on_storage_user_row() {
                     if let Some(user) = self.selected_storage_user() {
                         self.request_storage_detail(user);
                     }
@@ -1606,6 +1657,41 @@ impl App {
         self.interval = Duration::from_secs_f64(secs);
         self.state.intervals = Intervals::from_base(self.interval);
         self.note(format!("更新間隔 {secs:.1}s"));
+    }
+
+    /// 焦點是不是停在 User Storage 的某個使用者那一列。
+    ///
+    /// `list_index` 只有清單裡的列才有，分頁本身沒有 —— 用它判斷才不會在
+    /// 分頁上按 Enter 就跳去展開明細。
+    fn on_storage_user_row(&self) -> bool {
+        self.view == View::Admin
+            && self.admin.tab() == AdminTab::Storage
+            && self
+                .focus
+                .and_then(|f| self.regions.get(f))
+                .is_some_and(|r| r.list_index.is_some())
+    }
+
+    /// 明細換到這個人的上一顆 / 下一顆碟（頭尾相接）。
+    fn switch_detail_disk(&mut self, delta: i64) {
+        let Some(user) = self.admin.storage_detail_target() else {
+            return;
+        };
+        let tabs = match self.admin.storage.ready() {
+            Some(v) => crate::ui::admin::user_disk_tabs(v, &user),
+            None => return,
+        };
+        if tabs.is_empty() {
+            return;
+        }
+        let cur = self
+            .admin
+            .detail_mount
+            .as_ref()
+            .and_then(|m| tabs.iter().position(|t| t == m))
+            .unwrap_or(0);
+        let next = (cur as i64 + delta).rem_euclid(tabs.len() as i64) as usize;
+        self.admin.detail_mount = Some(tabs[next].clone());
     }
 
     fn selected_storage_user(&self) -> Option<String> {

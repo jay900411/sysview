@@ -1,4 +1,4 @@
-mod admin;
+pub(crate) mod admin;
 pub mod common;
 pub mod cpu;
 pub mod dino;

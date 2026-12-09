@@ -2113,3 +2113,419 @@ fn the_game_over_screen_shows_the_board_and_asks_for_a_name() {
     app.on_key(Key::Esc);
     assert!(matches!(app.modal, Modal::None));
 }
+
+// ─────────────────────────────────────────────────────────────────────
+// User Storage：每顆碟一欄
+//
+// 使用者回報：「user storage 只顯示系統碟，其他碟都要列出來」。
+// 大家的資料搬到資料碟、家目錄只留 `~/data` 連結之後，只掃家目錄的
+// 版本把某人算成 148 MB，實際上他在資料碟上有 300 GB。
+// ─────────────────────────────────────────────────────────────────────
+
+const USB: &str = "/media/carol/5f0c2e7b-1a94-4d3e-b6c8-2d7e9a0f4b13";
+
+/// 跟實驗室那台同樣形狀的資料：系統碟 + 資料碟 + USB 碟 + 空的暫存碟 + EFI。
+fn multi_disk_storage(data_complete: bool) -> serde_json::Value {
+    const M: u64 = 1 << 20;
+    const G: u64 = 1 << 30;
+    let fs = |mount: &str, dev: &str, total: u64, others: u64, complete: bool| {
+        let mut v = serde_json::json!({
+            "mount": mount, "device": dev, "fs_type": "ext4",
+            "total": total, "used": total / 2, "others": others,
+            "complete": complete, "stop_reason": if complete { "complete" } else { "timed out (partial)" },
+        });
+        if !complete {
+            v["scanned"] = serde_json::json!(0);
+        }
+        v
+    };
+    // 順序跟 helper 一樣：系統碟第一，其他照容量由大到小
+    let filesystems = vec![
+        fs("/", "/dev/nvme0n1p2", 916 * G, 81 * G, true),
+        fs(USB, "/dev/sdc", 2794 * G, 3 * G, true),
+        fs("/mnt/data", "/dev/sda1", 1863 * G, G, data_complete),
+        fs("/mnt/scratch", "/dev/sdb1", 441 * G, 0, true),
+        fs("/boot/efi", "/dev/nvme0n1p1", 512 * M, 6 * M, true),
+    ];
+    let mounts = ["/", USB, "/mnt/data", "/mnt/scratch", "/boot/efi"];
+    let users: Vec<_> = [
+        ("alice", [224 * G, 0, 12 * G]),
+        ("bob", [148 * M, 0, 300 * G]),
+        ("carol", [3900 * M, 800 * G, 71 * G]),
+        ("dave", [18 * M, 0, 500 * M]),
+        ("devuser", [27 * G, 0, 108 * G]),
+        ("erin", [1500 * M, 0, 90 * G]),
+    ]
+    .iter()
+    .enumerate()
+    .map(|(i, (name, b))| {
+        let disks: Vec<_> = mounts
+            .iter()
+            .enumerate()
+            .map(|(j, m)| {
+                let bytes = b.get(j).copied().unwrap_or(0);
+                // 每顆碟上的資料夾：proj 六成、env 三成、其餘是直接放在地盤裡的檔案
+                let base = match *m {
+                    "/" => format!("/home/{name}"),
+                    "/mnt/data" => format!("/mnt/data/users/{name}"),
+                    other => format!("{other}/{name}"),
+                };
+                let places = if bytes == 0 {
+                    vec![]
+                } else {
+                    vec![
+                        serde_json::json!({ "path": format!("{base}/proj"), "loose": false, "bytes": bytes / 10 * 6, "entries": 10 }),
+                        serde_json::json!({ "path": format!("{base}/env"), "loose": false, "bytes": bytes / 10 * 3, "entries": 10 }),
+                        serde_json::json!({ "path": base, "loose": true, "bytes": bytes - bytes / 10 * 9, "entries": 10 }),
+                    ]
+                };
+                serde_json::json!({ "mount": m, "bytes": bytes, "entries": 1000, "places": places })
+            })
+            .collect();
+        serde_json::json!({
+            "user": name, "uid": 1000 + i, "home": format!("/home/{name}"),
+            "bytes": b.iter().sum::<u64>(), "entries": 3000,
+            "complete": data_complete, "disks": disks,
+        })
+    })
+    .collect();
+    serde_json::json!({ "filesystems": filesystems, "users": users })
+}
+
+fn user_storage_screen(v: serde_json::Value, w: u16, h: u16) -> String {
+    let (mut app, _) = admin_app(1);
+    app.admin.storage = sysview::app::Async::Ready(v);
+    let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+    render(&app, &mut term)
+}
+
+/// 表頭那一行（有 USER 跟 TOTAL 的那行）。
+fn header_line(screen: &str) -> &str {
+    screen
+        .lines()
+        .find(|l| l.contains("USER") && l.contains("TOTAL"))
+        .unwrap_or_else(|| panic!("找不到表頭：\n{screen}"))
+}
+
+fn row_of<'a>(screen: &'a str, user: &str) -> &'a str {
+    screen
+        .lines()
+        // 選到的那一列前面有焦點標記 ▸
+        .find(|l| {
+            l.split_whitespace()
+                .any(|w| w.trim_start_matches(['│', '▸']) == user)
+        })
+        .unwrap_or_else(|| panic!("找不到 {user} 那一列：\n{screen}"))
+}
+
+#[test]
+fn user_storage_has_a_column_for_every_disk_with_user_files() {
+    let s = user_storage_screen(multi_disk_storage(true), 160, 30);
+    let header = header_line(&s);
+    for col in ["/", "/mnt/data", "5f0c2e7b-1a94"] {
+        assert!(header.contains(col), "表頭要有 {col} 這顆碟：\n{s}");
+    }
+    // 資料碟上的 300 GB 要看得到 —— 這就是這次修的東西
+    let bob = row_of(&s, "bob");
+    assert!(bob.contains("300 GB"), "bob 在資料碟的用量要列出來：\n{s}");
+    assert!(bob.contains("148 MB"), "系統碟那欄照樣在：\n{s}");
+    // 一個人只用了系統碟：其他碟畫「—」而不是 0
+    assert!(row_of(&s, "alice").contains('—'), "{s}");
+    // 沒有人用的碟不佔欄，但要寫出來，不然看起來像漏掃
+    assert!(!header.contains("scratch"), "空的暫存碟不該佔一欄：\n{s}");
+    assert!(
+        s.contains("沒有使用者檔案：/mnt/scratch /boot/efi"),
+        "沒有使用者檔案的碟要列在說明列：\n{s}"
+    );
+    // 其他擁有者（root、系統帳號）那一列，讓加總對得上 df
+    assert!(row_of(&s, "其他擁有者").contains("81.0 GB"), "{s}");
+    // 每顆碟是哪個裝置
+    assert!(s.contains("/mnt/data sda1"), "{s}");
+}
+
+#[test]
+fn user_storage_gives_up_home_before_any_disk_column() {
+    for w in [100u16, 110] {
+        let s = user_storage_screen(multi_disk_storage(true), w, 30);
+        let header = header_line(&s);
+        assert!(
+            !header.contains("HOME"),
+            "{w} 寬放不下全部時先拿掉 HOME：\n{s}"
+        );
+        assert!(
+            header.contains("/mnt/data") && header.contains("5f0c2e7b"),
+            "{w} 寬：碟的欄比 HOME 重要：\n{s}"
+        );
+        assert!(header.contains("SHARE"), "{w} 寬：SHARE 還在：\n{s}");
+    }
+    // 真的太窄：剩下的碟說明列會講
+    let s = user_storage_screen(multi_disk_storage(true), 80, 24);
+    assert!(s.contains("放不下"), "放不下的碟要講出來：\n{s}");
+    // TOTAL 是所有碟的加總，不是畫出來那幾欄的加總（使用者列與表尾同一個定義）
+    assert!(row_of(&s, "bob").contains("300 GB"), "{s}");
+    assert!(
+        row_of(&s, "其他擁有者").contains("85.0 GB"),
+        "表尾 TOTAL 也要算進沒畫出來的碟：\n{s}"
+    );
+    // 夠寬就全部都在
+    let s = user_storage_screen(multi_disk_storage(true), 200, 30);
+    assert!(header_line(&s).contains("HOME"), "{s}");
+}
+
+#[test]
+fn a_disk_that_did_not_finish_is_flagged_on_its_column_not_on_every_row() {
+    let s = user_storage_screen(multi_disk_storage(false), 160, 30);
+    assert!(
+        header_line(&s).contains("/mnt/data*"),
+        "沒掃完的碟欄頭要帶 *：\n{s}"
+    );
+    assert!(s.contains("沒掃完"), "說明列要講是哪顆沒掃完：\n{s}");
+    assert!(
+        !row_of(&s, "bob").contains("partial"),
+        "一顆碟沒掃完不該讓每一列都寫 partial：\n{s}"
+    );
+}
+
+#[test]
+fn a_disk_that_could_not_be_scanned_is_not_reported_as_empty() {
+    // USB 碟開不進去：每個人在上面都是 0。那是「不知道」，不是「沒有」
+    let mut v = multi_disk_storage(true);
+    v["filesystems"][1]["complete"] = serde_json::json!(false);
+    v["filesystems"][1]["error"] = serde_json::json!("掛載點跟掛載表對不上");
+    for u in v["users"].as_array_mut().unwrap() {
+        u["disks"][1]["bytes"] = serde_json::json!(0);
+    }
+    let s = user_storage_screen(v, 200, 30);
+    assert!(
+        header_line(&s).contains("5f0c2e7b-1a9…*"),
+        "要留一欄帶 *：\n{s}"
+    );
+    assert!(s.contains("沒掃完（掛載點跟掛載表對不上）"), "{s}");
+    let idle = s
+        .lines()
+        .find_map(|l| l.split("沒有使用者檔案：").nth(1))
+        .and_then(|rest| rest.split(" · ").next())
+        .unwrap_or_else(|| panic!("{s}"));
+    assert!(idle.contains("/mnt/scratch"), "{s}");
+    assert!(
+        !idle.contains("5f0c2e7b"),
+        "掃不進去的碟不能算成空碟：\n{s}"
+    );
+}
+
+#[test]
+fn user_storage_still_reads_an_old_helper_that_only_scanned_homes() {
+    // 新 TUI 配舊 helper（還沒 make install）：沒有 filesystems，退回只有 TOTAL
+    let old = serde_json::json!({ "users": [
+        { "user": "alice", "home": "/home/alice", "bytes": 1u64 << 30, "entries": 10, "complete": true },
+        { "user": "bob", "home": "/home/bob", "bytes": 1u64 << 20, "entries": 10, "complete": false },
+    ]});
+    let s = user_storage_screen(old, 160, 30);
+    assert!(row_of(&s, "alice").contains("1.00 GB"), "{s}");
+    assert!(
+        row_of(&s, "bob").contains("partial"),
+        "舊格式的 partial 照舊標在列上：\n{s}"
+    );
+    assert!(!s.contains("其他擁有者"), "沒有逐碟資料就沒有這一列：\n{s}");
+}
+
+#[test]
+fn user_storage_selection_still_walks_every_user_with_footer_rows() {
+    // 表尾多了兩列，清單可見列數變少（16 列高只看得到 5 個人，要捲動）：
+    // 最後一個人仍要選得到、看得到，表尾也還在
+    let (mut app, _) = admin_app(1);
+    app.admin.storage = sysview::app::Async::Ready(multi_disk_storage(true));
+    let mut term = Terminal::new(TestBackend::new(160, 16)).unwrap();
+    frame(&mut app, &mut term);
+    app.on_key(Key::Enter);
+    frame(&mut app, &mut term);
+    app.on_key(Key::Enter);
+    frame(&mut app, &mut term);
+    let s = render(&app, &mut term);
+    assert!(
+        !s.contains("erin"),
+        "這個高度一開始應該看不到最後一個人：\n{s}"
+    );
+    for _ in 0..5 {
+        app.on_key(Key::Down);
+        frame(&mut app, &mut term);
+    }
+    assert_eq!(app.admin.selected, 5, "要能一路走到最後一個人");
+    let s = render(&app, &mut term);
+    assert!(
+        row_of(&s, "erin").contains("91.5 GB"),
+        "選到的人要在畫面上：\n{s}"
+    );
+    assert!(s.contains("其他擁有者"), "捲動之後表尾還在：\n{s}");
+}
+
+// 使用者回報：「按 enter 進去好像還是只能看系統碟」「做成有分頁讓我能
+// enter 後切碟看」。明細改成一顆碟一個分頁，資料夾清單來自全碟掃描本身。
+
+/// 進到使用者清單、停在第一個人身上。
+fn storage_rows(w: u16, h: u16) -> (App, Terminal<TestBackend>) {
+    let (mut app, _) = admin_app(1);
+    app.admin.storage = sysview::app::Async::Ready(multi_disk_storage(true));
+    let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+    frame(&mut app, &mut term);
+    app.on_key(Key::Enter);
+    frame(&mut app, &mut term);
+    app.on_key(Key::Enter);
+    frame(&mut app, &mut term);
+    (app, term)
+}
+
+/// 明細面板的分頁列：有反白的那個分頁的文字。
+fn active_disk_tab(app: &App, term: &mut Terminal<TestBackend>) -> String {
+    use ratatui::style::Modifier;
+    render(app, term);
+    let buf = term.backend().buffer();
+    let area = buf.area();
+    // 明細面板在畫面下半部；分頁列是那裡第一個有反白、而且不是使用者列的格子
+    for y in area.height / 2..area.height {
+        let row: String = (0..area.width)
+            .filter(|&x| buf[(x, y)].modifier.contains(Modifier::REVERSED))
+            .map(|x| buf[(x, y)].symbol().to_owned())
+            .collect();
+        if row.contains("GB") || row.contains("MB") || row.contains("TB") {
+            return row.trim().to_owned();
+        }
+    }
+    panic!("找不到明細的分頁列：\n{}", sysview::ui::buffer_text(buf));
+}
+
+#[test]
+fn enter_on_a_user_shows_their_folders_on_their_biggest_disk_first() {
+    let (mut app, mut term) = storage_rows(160, 40);
+    // alice：/ 224 GB、/mnt/data 12 GB
+    app.on_key(Key::Enter);
+    let s = frame(&mut app, &mut term);
+    assert!(s.contains("alice 的資料夾"), "{s}");
+    assert!(
+        matches!(app.admin.detail, sysview::app::Async::Idle),
+        "有資料夾清單就不該再呼叫 helper"
+    );
+    assert_eq!(
+        active_disk_tab(&app, &mut term),
+        "/ 224 GB",
+        "先看用最多的那顆"
+    );
+    // 家目錄底下寫成 ~
+    assert!(s.contains("~/proj"), "{s}");
+    assert!(s.contains("~（這一層的檔案）"), "{s}");
+    // 其他碟的分頁也在
+    assert!(s.contains("/mnt/data 12.0 GB"), "{s}");
+}
+
+#[test]
+fn arrows_switch_the_detail_between_disks() {
+    let (mut app, mut term) = storage_rows(160, 40);
+    for _ in 0..2 {
+        app.on_key(Key::Down); // carol：USB 800 GB、/mnt/data 71 GB、/ 3.8 GB
+        frame(&mut app, &mut term);
+    }
+    app.on_key(Key::Enter);
+    frame(&mut app, &mut term);
+    assert!(active_disk_tab(&app, &mut term).starts_with("5f0c2e7b"));
+    app.on_key(Key::Right);
+    let s = frame(&mut app, &mut term);
+    assert_eq!(active_disk_tab(&app, &mut term), "/mnt/data 71.0 GB");
+    assert!(
+        s.contains("/mnt/data/users/carol/proj"),
+        "→ 之後要列資料碟上的資料夾：\n{s}"
+    );
+    app.on_key(Key::Right);
+    frame(&mut app, &mut term);
+    assert_eq!(active_disk_tab(&app, &mut term), "/ 3.81 GB");
+    app.on_key(Key::Right);
+    frame(&mut app, &mut term);
+    assert!(
+        active_disk_tab(&app, &mut term).starts_with("5f0c2e7b"),
+        "頭尾相接"
+    );
+    app.on_key(Key::Left);
+    frame(&mut app, &mut term);
+    assert_eq!(active_disk_tab(&app, &mut term), "/ 3.81 GB");
+    // ←→ 換碟時焦點還在 carol 那一列，沒有跑去別的地方
+    assert_eq!(app.admin.selected, 2);
+}
+
+#[test]
+fn moving_to_another_user_keeps_looking_at_the_same_disk() {
+    // 還沒用 ←→ 選過碟：每個人先看他自己用最多的那顆 —— 一路往下看，
+    // 就知道每個人的東西主要在哪
+    let (mut app, mut term) = storage_rows(160, 40);
+    app.on_key(Key::Down); // bob
+    frame(&mut app, &mut term);
+    app.on_key(Key::Enter);
+    frame(&mut app, &mut term);
+    assert_eq!(active_disk_tab(&app, &mut term), "/mnt/data 300 GB");
+    app.on_key(Key::Up); // alice 最多的是 /
+    let s = frame(&mut app, &mut term);
+    assert!(s.contains("alice 的資料夾"), "明細要跟著選取換人：\n{s}");
+    assert_eq!(active_disk_tab(&app, &mut term), "/ 224 GB");
+
+    // 用 ←→ 選了 /mnt/data 之後：換人也停在 /mnt/data，方便逐人比同一顆碟
+    app.on_key(Key::Right);
+    frame(&mut app, &mut term);
+    assert_eq!(active_disk_tab(&app, &mut term), "/mnt/data 12.0 GB");
+    app.on_key(Key::Down);
+    frame(&mut app, &mut term);
+    app.on_key(Key::Down); // carol 最多的是 USB，但選的是 /mnt/data
+    frame(&mut app, &mut term);
+    assert_eq!(active_disk_tab(&app, &mut term), "/mnt/data 71.0 GB");
+
+    // 換到的人在那顆碟上沒東西 → 退回他用最多的那顆
+    let (mut app, mut term) = storage_rows(160, 40);
+    app.admin.storage = sysview::app::Async::Ready({
+        let mut v = multi_disk_storage(true);
+        v["users"][1]["disks"][2]["bytes"] = serde_json::json!(0);
+        v
+    });
+    app.on_key(Key::Enter);
+    frame(&mut app, &mut term);
+    app.on_key(Key::Right); // alice → /mnt/data
+    frame(&mut app, &mut term);
+    app.on_key(Key::Down); // bob 在 /mnt/data 上沒東西了
+    frame(&mut app, &mut term);
+    assert_eq!(active_disk_tab(&app, &mut term), "/ 148 MB");
+}
+
+#[test]
+fn esc_folds_the_detail_before_leaving_the_list() {
+    let (mut app, mut term) = storage_rows(160, 40);
+    app.on_key(Key::Enter);
+    frame(&mut app, &mut term);
+    assert!(app.admin.detail_user.is_some());
+    app.on_key(Key::Esc);
+    let s = frame(&mut app, &mut term);
+    assert!(app.admin.detail_user.is_none(), "第一次 Esc 收起明細");
+    assert!(!s.contains("的資料夾"), "{s}");
+    assert_eq!(app.focus_depth(), 2, "焦點還在使用者列上");
+    app.on_key(Key::Esc);
+    frame(&mut app, &mut term);
+    assert_eq!(app.focus_depth(), 1, "再按一次才往上退");
+}
+
+#[test]
+fn a_long_folder_list_ends_with_a_remainder_row_that_adds_up() {
+    // 某人在一顆碟上有 30 個資料夾，面板只放得下幾個：最後一列合計其餘的
+    let mut v = multi_disk_storage(true);
+    let places: Vec<_> = (0..30u64)
+        .map(|i| serde_json::json!({ "path": format!("/home/alice/d{i:02}"), "loose": false, "bytes": (30 - i) << 30, "entries": 1 }))
+        .collect();
+    let total: u64 = (1..=30u64).map(|i| i << 30).sum();
+    v["users"][0]["disks"][0]["places"] = serde_json::json!(places);
+    v["users"][0]["disks"][0]["bytes"] = serde_json::json!(total);
+    let (mut app, mut term) = storage_rows(160, 30);
+    app.admin.storage = sysview::app::Async::Ready(v);
+    app.on_key(Key::Enter);
+    let s = frame(&mut app, &mut term);
+    assert!(s.contains("~/d00"), "{s}");
+    assert!(!s.contains("~/d29"), "這個高度放不下 30 個：\n{s}");
+    let rest = s
+        .lines()
+        .find(|l| l.contains("其餘"))
+        .unwrap_or_else(|| panic!("要有「其餘」：\n{s}"));
+    assert!(rest.contains("個位置"), "{s}");
+}

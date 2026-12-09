@@ -303,33 +303,179 @@ unsafe fn cstr(p: *const libc::c_char) -> String {
 // 各項操作
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// 每位使用者的家目錄用量。有整體預算上限，避免掃到天荒地老。
+/// 每位使用者在**每顆實體碟**上的用量。
+///
+/// 以前只掃各人的家目錄，而掃描器不跟隨 symlink、不跨檔案系統 —— 資料搬到
+/// 資料碟、家裡只留 `~/data` 連結的人，會被算成只用了幾百 MB。現在每顆碟整顆
+/// 走一遍，依**檔案擁有者**加總（quota 語意），不用猜各台機器的目錄慣例，
+/// 也不必去跟隨使用者自己建的 symlink。
+///
+/// 要掃哪些碟來自核心的掛載表，不接受任何參數；每顆碟各自有 deadline，
+/// 平行掃，所以整體時間是「最慢那顆」而不是全部加起來。
 fn storage_users() -> anyhow::Result<serde_json::Value> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use storage_scan::{FsTarget, OwnerScan};
+    use sysview::collectors::disk;
+
     let users = real_users();
-    let cancel = Cancel::new();
-    // 整體 90 秒預算，平均分給每個使用者，至少每人 5 秒。
-    let per_user = std::time::Duration::from_secs((90 / users.len().max(1) as u64).max(5));
-    let limits = ScanLimits {
-        deadline: per_user,
-        ..Default::default()
+    let mountinfo = util::read_string("/proc/self/mountinfo")
+        .map_err(|e| anyhow::anyhow!("讀不到掛載表：{e}"))?;
+    // 容量數字跟 Storage 頁同一個來源（statvfs），兩頁對得起來
+    let mut targets: Vec<(FsTarget, Option<disk::Mount>)> =
+        storage_scan::scannable_filesystems(&disk::parse_mountinfo(&mountinfo))
+            .into_iter()
+            .map(|t| {
+                let m = disk::statvfs(&t.mount_point).and_then(|st| {
+                    let e = disk::MountEntry {
+                        device: t.device.clone(),
+                        mount_point: t.mount_point.clone(),
+                        fs_type: t.fs_type.clone(),
+                    };
+                    disk::mount_from_statvfs(&e, &st)
+                });
+                (t, m)
+            })
+            .collect();
+    // 系統碟放第一欄，其他照容量由大到小（跟 Storage 頁的順序一致）
+    targets.sort_by_key(|(t, m)| {
+        (
+            t.mount_point != "/",
+            std::cmp::Reverse(m.as_ref().map_or(0, |m| m.total)),
+        )
+    });
+
+    let limits_for = |m: &Option<disk::Mount>| {
+        // 整顆碟的項目數大約就是已用 inode 數（hard link 多出幾個目錄項）。
+        // 預設的 300 萬是給單一家目錄的；系統碟動輒四、五百萬，照預設會永遠 partial。
+        // XFS / Btrfs 不回報 inode 總數，就只靠 deadline。
+        let max_entries = match m {
+            Some(m) if m.inodes_total > 0 => m
+                .inodes_used
+                .saturating_mul(2)
+                .clamp(ScanLimits::default().max_entries, 50_000_000),
+            _ => 50_000_000,
+        };
+        ScanLimits {
+            deadline: std::time::Duration::from_secs(90),
+            max_entries,
+            ..Default::default()
+        }
     };
 
-    let mut results = Vec::new();
-    for u in &users {
-        let r = storage_scan::scan_directory(&u.home, limits, &cancel);
-        results.push(json!({
-            "user": u.name,
-            "uid": u.uid,
-            "home": u.home.to_string_lossy(),
-            "bytes": r.bytes,
-            "entries": r.entries,
-            "denied": r.denied,
-            "complete": r.stop.is_complete(),
-            "stop_reason": r.stop.label(),
-            "elapsed_ms": r.elapsed_ms,
-        }));
-    }
-    Ok(json!({ "users": results }))
+    // 平行掃。不開到每顆碟一條：每層目錄要佔兩個 fd，四條 × 64 層
+    // 還在 sudo 預設的 1024 個 fd 以內。
+    let cancel = Cancel::new();
+    let next = AtomicUsize::new(0);
+    let workers = targets.len().clamp(1, 4);
+    let mut done: Vec<(usize, std::io::Result<OwnerScan>)> = std::thread::scope(|s| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                s.spawn(|| {
+                    let mut out = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        let Some((t, m)) = targets.get(i) else { break };
+                        let r = storage_scan::scan_by_owner(
+                            std::path::Path::new(&t.mount_point),
+                            t.dev,
+                            limits_for(m),
+                            &cancel,
+                        );
+                        out.push((i, r));
+                    }
+                    out
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap_or_default())
+            .collect()
+    });
+    done.sort_by_key(|(i, _)| *i);
+    let scan_of = |i: usize| done.iter().find(|(j, _)| *j == i).map(|(_, r)| r);
+
+    let real_uids: std::collections::HashSet<u32> = users.iter().map(|u| u.uid).collect();
+    let filesystems: Vec<_> = targets
+        .iter()
+        .enumerate()
+        .map(|(i, (t, m))| {
+            let mut v = json!({
+                "mount": t.mount_point,
+                "device": t.device,
+                "fs_type": t.fs_type,
+                "total": m.as_ref().map(|m| m.total),
+                "used": m.as_ref().map(|m| m.used),
+            });
+            match scan_of(i) {
+                Some(Ok(r)) => {
+                    let mine: u64 = r
+                        .owners
+                        .iter()
+                        .filter(|(uid, _)| real_uids.contains(uid))
+                        .map(|(_, o)| o.bytes)
+                        .sum();
+                    v["scanned"] = json!(r.bytes);
+                    // root、系統帳號、已刪除帳號留下的 uid —— 不屬於清單上任何人
+                    v["others"] = json!(r.bytes.saturating_sub(mine));
+                    v["entries"] = json!(r.entries);
+                    v["complete"] = json!(r.stop.is_complete());
+                    v["stop_reason"] = json!(r.stop.label());
+                    v["elapsed_ms"] = json!(r.elapsed_ms);
+                }
+                Some(Err(e)) => {
+                    v["complete"] = json!(false);
+                    v["error"] = json!(e.to_string());
+                }
+                None => {
+                    v["complete"] = json!(false);
+                    v["error"] = json!("掃描中斷");
+                }
+            }
+            v
+        })
+        .collect();
+    let all_complete = filesystems
+        .iter()
+        .all(|f| f["complete"].as_bool().unwrap_or(false));
+
+    let results: Vec<_> = users
+        .iter()
+        .map(|u| {
+            let disks: Vec<_> = targets
+                .iter()
+                .enumerate()
+                .map(|(i, (t, _))| {
+                    let (o, places) = match scan_of(i) {
+                        Some(Ok(r)) => (
+                            r.owners.get(&u.uid).copied().unwrap_or_default(),
+                            r.places.get(&u.uid).cloned().unwrap_or_default(),
+                        ),
+                        _ => Default::default(),
+                    };
+                    // 按 Enter 看到的明細就是這份 —— 掃描時順便記下的，不必再掃一次
+                    json!({
+                        "mount": t.mount_point,
+                        "bytes": o.bytes,
+                        "entries": o.entries,
+                        "places": places,
+                    })
+                })
+                .collect();
+            let sum = |k: &str| -> u64 { disks.iter().filter_map(|d| d[k].as_u64()).sum() };
+            json!({
+                "user": u.name,
+                "uid": u.uid,
+                "home": u.home.to_string_lossy(),
+                "bytes": sum("bytes"),
+                "entries": sum("entries"),
+                // 任何一顆碟沒掃完，每個人的數字都可能偏低
+                "complete": all_complete,
+                "disks": disks,
+            })
+        })
+        .collect();
+    Ok(json!({ "filesystems": filesystems, "users": results }))
 }
 
 /// 單一使用者家目錄的第一層明細（drill-down）。
