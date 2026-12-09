@@ -30,7 +30,8 @@ const MAX_USERNAME: usize = 64;
 pub enum Operation {
     /// 探測：helper 在不在、版本對不對、我們是不是 root。唯讀且無副作用。
     Capability,
-    /// 每個使用者的家目錄用量（唯讀，按需執行）。
+    /// 每個使用者在每顆實體碟上的用量，依檔案擁有者加總（唯讀，按需執行）。
+    /// 要掃哪些碟由 helper 自己讀核心的掛載表決定，一樣**不接受任何參數**。
     StorageUsers,
     /// 某個使用者家目錄的第一層明細。**只接受使用者名稱，不接受路徑。**
     StorageUserDetail { user: String },

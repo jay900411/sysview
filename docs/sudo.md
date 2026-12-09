@@ -195,7 +195,7 @@ sysview-priv[12345]: uid=1000 op=process-signal target_pid=4321 signal=TERM resu
 | 操作 | 會改狀態 | 說明 |
 |---|---|---|
 | `capability` | 否 | 探測 helper 版本與權限 |
-| `storage-users` | 否 | 各使用者家目錄用量 |
+| `storage-users` | 否 | 各使用者在每顆實體碟上的用量（依檔案擁有者） |
 | `storage-user-detail --user X` | 否 | 單一使用者的第一層明細 |
 | `user-memory` | 否 | 各使用者記憶體（RSS / PSS） |
 | `gpu-users` | 否 | 各使用者 GPU VRAM |
