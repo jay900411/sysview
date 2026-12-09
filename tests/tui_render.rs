@@ -26,12 +26,38 @@ fn app_with(view: View, w: u16, h: u16) -> (App, Terminal<TestBackend>) {
     };
     let mut app = App::new(config, ColorDepth::TrueColor);
     app.view = view;
-    app.tick(std::time::Instant::now());
-    // 再取樣一次才有差分資料（速率、使用率）
-    std::thread::sleep(std::time::Duration::from_millis(60));
-    app.tick(std::time::Instant::now());
+    warm_up(&mut app);
     let terminal = Terminal::new(TestBackend::new(w, h)).expect("TestBackend");
     (app, terminal)
+}
+
+/// 取樣到「畫面上該有的東西都有了」為止。
+///
+/// * 速率、使用率要兩次取樣才算得出差值 —— 中間隔一小段。
+/// * 行程清單是**背景執行緒**掃的（主迴圈不能被 `/proc` 卡住），要等它回來。
+///   以前只固定睡 60 ms，等於在賭 `/proc` 夠小：CI runner 一兩百個行程，幾毫秒
+///   就掃完；實驗室那台曾有一萬五千個（一個容器不回收殭屍），一輪兩三百毫秒，
+///   畫的時候行程表還是空的，三個 Processes 測試一起失敗 —— 跟程式對錯無關。
+///
+/// 判斷「第一輪回來了」用清單非空：測試行程自己就在 `/proc` 裡，掃完不可能是空的。
+/// 不用 `is_pending()`：收到結果的同一次 tick 若剛好到了掃描間隔，會立刻再送下一輪，
+/// 機器一慢就永遠等不到它變 false。
+fn warm_up(app: &mut App) {
+    use std::time::{Duration, Instant};
+    app.tick(Instant::now());
+    std::thread::sleep(Duration::from_millis(60));
+    app.tick(Instant::now());
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while app.state.process.state().processes.is_empty() {
+        // 等不到就明講，不要讓後面的測試用「沒有可選的列」這種誤導的訊息失敗
+        assert!(
+            Instant::now() < deadline,
+            "行程背景掃描 20 秒內都沒有回來（上一輪花了 {:?}）",
+            app.state.process.last_cost()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+        app.tick(Instant::now());
+    }
 }
 
 /// 畫一幀並讀回畫面文字。
@@ -1139,9 +1165,7 @@ fn app_with_visual(view: View, w: u16, h: u16, deco: &str) -> (App, Terminal<Tes
     };
     let mut app = App::new(config, ColorDepth::TrueColor);
     app.view = view;
-    app.tick(std::time::Instant::now());
-    std::thread::sleep(std::time::Duration::from_millis(60));
-    app.tick(std::time::Instant::now());
+    warm_up(&mut app);
     (app, Terminal::new(TestBackend::new(w, h)).expect("term"))
 }
 
