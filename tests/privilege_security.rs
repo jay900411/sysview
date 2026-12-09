@@ -7,13 +7,12 @@ use std::path::PathBuf;
 use std::process::Command;
 
 fn helper() -> PathBuf {
-    // 測試執行檔在 target/<profile>/deps/，helper 在 target/<profile>/
-    let mut p = std::env::current_exe().expect("current_exe");
-    p.pop();
-    if p.ends_with("deps") {
-        p.pop();
-    }
-    p.join("sysview-priv")
+    // 讓 Cargo 直接告訴我們 bin 在哪（跟 tests/cli.rs 同一個做法）。
+    //
+    // 以前是從測試執行檔的位置往回推「target/<profile>/deps/ 的上一層」，
+    // 新版 Cargo 把測試執行檔搬到 target/<profile>/build/<pkg>/<hash>/out/
+    // 之後就推錯了 —— CI 換到新的 stable 時六個測試一起找不到 helper。
+    PathBuf::from(env!("CARGO_BIN_EXE_sysview-priv"))
 }
 
 fn run(args: &[&str]) -> (i32, String, String) {
